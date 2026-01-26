@@ -12,7 +12,7 @@ async function sleep(ms) {
 async function initiateTransfer(argv) {
     const { folder, to, credentials, concurrency } = argv;
     console.log(`Starting Initiate Mode...`);
-    console.log(`Target Folder: ${folder}`);
+    console.log(`Target Folder: ${folder || 'Entire Drive (root)'}`);
     console.log(`Target Email: ${to}`);
     console.log(`Concurrency: ${concurrency}`);
 
@@ -21,11 +21,17 @@ async function initiateTransfer(argv) {
         const drive = google.drive({ version: 'v3', auth: authClient });
         const limit = pLimit(concurrency);
 
-        // First, apply to the root folder itself
-        console.log(`Processing root folder: ${folder}`);
-        await applyPendingOwner(drive, folder, to);
+        if (folder) {
+            // Process a specific folder
+            console.log(`Processing root folder: ${folder}`);
+            await applyPendingOwner(drive, folder, to);
+            await processFolder(drive, folder, to, limit);
+        } else {
+            // Process entire drive root
+            console.log(`Processing entire My Drive root...`);
+            await processFolder(drive, 'root', to, limit);
+        }
 
-        await processFolder(drive, folder, to, limit);
         console.log('Initiate transfer completed successfully.');
     } catch (err) {
         console.error('Error during initiate transfer:', err);
@@ -270,9 +276,9 @@ yargs(hideBin(process.argv))
     .command('initiate', 'Initiate ownership transfer', (yargs) => {
         return yargs
             .option('folder', {
-                describe: 'Source Folder ID',
+                describe: 'Source Folder ID (omit to transfer entire drive)',
                 type: 'string',
-                demandOption: true
+                demandOption: false
             })
             .option('to', {
                 describe: 'Target Account Email (the new owner)',

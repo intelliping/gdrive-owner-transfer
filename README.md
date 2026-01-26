@@ -79,7 +79,16 @@ node transfer.js initiate \
   --concurrency 10
 ```
 
--   **`folder`**: The ID from the URL of the folder you want to transfer.
+**Or, to transfer the entire drive:**
+
+```bash
+node transfer.js initiate \
+  --to <TARGET_EMAIL> \
+  --credentials <PATH_TO_CREDENTIALS_JSON> \
+  --concurrency 10
+```
+
+-   **`folder`**: (Optional) The ID of the folder you want to transfer. **Omit to transfer your entire drive.**
 -   **`to`**: The email address of the destination (@gmail.com) account.
 -   **`credentials`**: Path to your downloaded client secret JSON.
 -   **`concurrency`**: (Optional) Number of parallel requests (default: 5).
