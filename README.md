@@ -110,9 +110,11 @@ node transfer.js accept \
 
 ## Troubleshooting
 
--   **Rate Limits**: Google Drive API has limits; wait 500ms between requests (built-in).
--   **"Owner cannot be removed"**: This warning usually occurs if a file is already in a partially transferred state or if the destination user already has higher permissions.
--   **In-Memory Tokens**: For security, this app does not save tokens. You will need to click the auth link and paste the code for each session.
+-   **"localhost refused to connect" during authorization**: This is **expected behavior**. After you authorize the app in your browser, Google redirects you to `http://localhost` which shows an error page. **Don't worry!** The authorization code is still in your browser's URL bar. Look for the `code=` parameter in the URL (e.g., `http://localhost/?code=4/0ASc3gC...&scope=...`). Copy the code value (everything between `code=` and `&scope`) and paste it into the terminal.
+-   **Rate Limits**: Google Drive API has limits; the tool includes automatic delays between requests.
+-   **"Owner cannot be removed"**: This warning usually occurs if a file is already owned by the destination account or is in a partially transferred state.
+-   **Shortcuts**: Google Drive shortcuts (`application/vnd.google-apps.shortcut`) cannot have their ownership transferred. The tool will skip these and log a warning.
+-   **In-Memory Tokens**: For security, this app does not save tokens. You will need to authorize each session.
 
 ## License
 
