@@ -252,11 +252,14 @@ async function acceptItem(drive, fileId, name, forceMoveToRoot = false) {
 
 async function performAcceptCrawl(drive, folderId, limit) {
     let pageToken = null;
+    let totalProcessed = 0;
+    let pageNum = 0;
     const query = folderId
         ? `'${folderId}' in parents and trashed = false`
         : "sharedWithMe = true and trashed = false";
 
     do {
+        pageNum++;
         try {
             const res = await drive.files.list({
                 q: query,
@@ -267,14 +270,22 @@ async function performAcceptCrawl(drive, folderId, limit) {
 
             const files = res.data.files;
             pageToken = res.data.nextPageToken;
+            totalProcessed += files.length;
+
+            console.log(`[Accept ${folderId || 'sharedWithMe'}] Page ${pageNum}: ${files.length} items${pageToken ? ' (more pages...)' : ' (last page)'}`);
 
             if (files.length) {
                 const tasks = files.map(file => limit(async () => {
-                    // 1. Try to accept it
-                    await acceptItem(drive, file.id, file.name, false);
+                    // 1. Try to accept it (don't let errors stop recursion)
+                    try {
+                        await acceptItem(drive, file.id, file.name, false);
+                    } catch (acceptErr) {
+                        console.error(`  -> [${file.name}] Accept error: ${acceptErr.message}`);
+                    }
 
-                    // 2. If it's a folder, crawl it too
+                    // 2. ALWAYS crawl folders, even if accept failed
                     if (file.mimeType === 'application/vnd.google-apps.folder') {
+                        console.log(`  -> Entering subfolder: ${file.name}`);
                         await performAcceptCrawl(drive, file.id, limit);
                     }
                     await sleep(100);
