@@ -112,19 +112,23 @@ async function processFolder(drive, folderId, email, limit) {
     // 1. Process files in the current folder
     let pageToken = null;
     let totalProcessed = 0;
+    let pageNum = 0;
 
     do {
+        pageNum++;
         try {
             const res = await drive.files.list({
                 q: `'${folderId}' in parents and trashed = false`,
                 fields: 'nextPageToken, files(id, name, mimeType)',
                 pageToken: pageToken,
-                pageSize: 100, // Adjust as needed
+                pageSize: 100,
             });
 
             const files = res.data.files;
             pageToken = res.data.nextPageToken;
             totalProcessed += files.length;
+
+            console.log(`[Folder ${folderId}] Page ${pageNum}: ${files.length} items${pageToken ? ' (more pages...)' : ' (last page)'}`);
 
             if (files.length) {
                 const tasks = files.map(file => limit(async () => {
