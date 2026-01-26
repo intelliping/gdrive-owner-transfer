@@ -75,12 +75,14 @@ Run this while logged into the account that currently owns the files.
 node transfer.js initiate \
   --folder <SOURCE_FOLDER_ID> \
   --to <TARGET_EMAIL> \
-  --credentials <PATH_TO_CREDENTIALS_JSON>
+  --credentials <PATH_TO_CREDENTIALS_JSON> \
+  --concurrency 10
 ```
 
 -   **`folder`**: The ID from the URL of the folder you want to transfer.
 -   **`to`**: The email address of the destination (@gmail.com) account.
 -   **`credentials`**: Path to your downloaded client secret JSON.
+-   **`concurrency`**: (Optional) Number of parallel requests (default: 5).
 
 ### Step 2: Accept Transfer (Destination Account)
 
@@ -89,11 +91,13 @@ Run this while logged into the account receiving the files.
 ```bash
 node transfer.js accept \
   --folder <SOURCE_FOLDER_ID> \
-  --credentials <PATH_TO_CREDENTIALS_JSON>
+  --credentials <PATH_TO_CREDENTIALS_JSON> \
+  --concurrency 10
 ```
 
 -   **`folder`**: (Recommended) Provide the same Folder ID to target it specifically.
 -   **`credentials`**: Path to the same client secret JSON (authorized by the destination user).
+-   **`concurrency`**: (Optional) Number of parallel requests (default: 5).
 
 ## Troubleshooting
 

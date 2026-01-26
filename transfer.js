@@ -3,26 +3,29 @@ const { authorize } = require('./auth');
 const { google } = require('googleapis');
 const yargs = require('yargs/yargs');
 const { hideBin } = require('yargs/helpers');
+const pLimit = require('p-limit');
 
 async function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 async function initiateTransfer(argv) {
-    const { folder, to, credentials } = argv;
+    const { folder, to, credentials, concurrency } = argv;
     console.log(`Starting Initiate Mode...`);
     console.log(`Target Folder: ${folder}`);
     console.log(`Target Email: ${to}`);
+    console.log(`Concurrency: ${concurrency}`);
 
     try {
         const authClient = await authorize(credentials);
         const drive = google.drive({ version: 'v3', auth: authClient });
+        const limit = pLimit(concurrency);
 
         // First, apply to the root folder itself
         console.log(`Processing root folder: ${folder}`);
         await applyPendingOwner(drive, folder, to);
 
-        await processFolder(drive, folder, to);
+        await processFolder(drive, folder, to, limit);
         console.log('Initiate transfer completed successfully.');
     } catch (err) {
         console.error('Error during initiate transfer:', err);
@@ -99,7 +102,7 @@ async function applyPendingOwner(drive, fileId, email, fileName = 'Unknown') {
     }
 }
 
-async function processFolder(drive, folderId, email) {
+async function processFolder(drive, folderId, email, limit) {
     // 1. Process files in the current folder
     let pageToken = null;
     do {
@@ -115,19 +118,20 @@ async function processFolder(drive, folderId, email) {
             pageToken = res.data.nextPageToken;
 
             if (files.length) {
-                for (const file of files) {
+                const tasks = files.map(file => limit(async () => {
                     console.log(`Processing child: ${file.name} (${file.id})`);
 
                     await applyPendingOwner(drive, file.id, email, file.name);
 
                     // Recursion
                     if (file.mimeType === 'application/vnd.google-apps.folder') {
-                        await processFolder(drive, file.id, email);
+                        await processFolder(drive, file.id, email, limit);
                     }
 
-                    // Basic rate limiting
-                    await sleep(500);
-                }
+                    // Small delay to prevent bursting
+                    await sleep(100);
+                }));
+                await Promise.all(tasks);
             }
         } catch (err) {
             console.error(`Error processing folder contents ${folderId}:`, err.message);
@@ -138,22 +142,24 @@ async function processFolder(drive, folderId, email) {
 }
 
 async function acceptTransfer(argv) {
-    const { credentials, folder } = argv;
+    const { credentials, folder, concurrency } = argv;
     console.log(`Starting Accept Mode...`);
+    console.log(`Concurrency: ${concurrency}`);
 
     try {
         const authClient = await authorize(credentials);
         const drive = google.drive({ version: 'v3', auth: authClient });
+        const limit = pLimit(concurrency);
 
         if (folder) {
             console.log(`Targeting specific folder: ${folder}`);
             // Force accept the target folder first
             await acceptItem(drive, folder, 'Target Folder', true);
             // Then crawl its children
-            await performAcceptCrawl(drive, folder);
+            await performAcceptCrawl(drive, folder, limit);
         } else {
             console.log('Searching for all pending transfers...');
-            await performAcceptCrawl(drive);
+            await performAcceptCrawl(drive, null, limit);
         }
 
         console.log(`Accept transfer mode completed.`);
@@ -222,7 +228,7 @@ async function acceptItem(drive, fileId, name, forceMoveToRoot = false) {
     }
 }
 
-async function performAcceptCrawl(drive, folderId = null) {
+async function performAcceptCrawl(drive, folderId, limit) {
     let pageToken = null;
     const query = folderId
         ? `'${folderId}' in parents and trashed = false`
@@ -240,15 +246,18 @@ async function performAcceptCrawl(drive, folderId = null) {
             const files = res.data.files;
             pageToken = res.data.nextPageToken;
 
-            for (const file of files) {
-                // 1. Try to accept it
-                await acceptItem(drive, file.id, file.name, false);
+            if (files.length) {
+                const tasks = files.map(file => limit(async () => {
+                    // 1. Try to accept it
+                    await acceptItem(drive, file.id, file.name, false);
 
-                // 2. If it's a folder, crawl it too
-                if (file.mimeType === 'application/vnd.google-apps.folder') {
-                    await performAcceptCrawl(drive, file.id);
-                }
-                await sleep(500);
+                    // 2. If it's a folder, crawl it too
+                    if (file.mimeType === 'application/vnd.google-apps.folder') {
+                        await performAcceptCrawl(drive, file.id, limit);
+                    }
+                    await sleep(100);
+                }));
+                await Promise.all(tasks);
             }
         } catch (err) {
             console.error(`Error listing files in ${folderId || 'search'}:`, err.message);
@@ -274,6 +283,11 @@ yargs(hideBin(process.argv))
                 describe: 'Path to credentials.json',
                 type: 'string',
                 demandOption: true
+            })
+            .option('concurrency', {
+                describe: 'Number of parallel requests',
+                type: 'number',
+                default: 5
             });
     }, initiateTransfer)
     .command('accept', 'Accept ownership transfer', (yargs) => {
@@ -286,6 +300,11 @@ yargs(hideBin(process.argv))
             .option('folder', {
                 describe: 'Target Folder ID to accept (and its children)',
                 type: 'string'
+            })
+            .option('concurrency', {
+                describe: 'Number of parallel requests',
+                type: 'number',
+                default: 5
             });
     }, acceptTransfer)
     .demandCommand(1, 'You must run a valid command')
