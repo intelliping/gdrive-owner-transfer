@@ -111,6 +111,8 @@ async function applyPendingOwner(drive, fileId, email, fileName = 'Unknown') {
 async function processFolder(drive, folderId, email, limit) {
     // 1. Process files in the current folder
     let pageToken = null;
+    let totalProcessed = 0;
+
     do {
         try {
             const res = await drive.files.list({
@@ -122,15 +124,22 @@ async function processFolder(drive, folderId, email, limit) {
 
             const files = res.data.files;
             pageToken = res.data.nextPageToken;
+            totalProcessed += files.length;
 
             if (files.length) {
                 const tasks = files.map(file => limit(async () => {
                     console.log(`Processing child: ${file.name} (${file.id})`);
 
-                    await applyPendingOwner(drive, file.id, email, file.name);
+                    // Try to apply permission (don't let errors stop recursion)
+                    try {
+                        await applyPendingOwner(drive, file.id, email, file.name);
+                    } catch (permErr) {
+                        console.error(`  -> [${file.name}] Permission error: ${permErr.message}`);
+                    }
 
-                    // Recursion
+                    // ALWAYS recurse into subfolders, even if permission failed
                     if (file.mimeType === 'application/vnd.google-apps.folder') {
+                        console.log(`  -> Entering subfolder: ${file.name}`);
                         await processFolder(drive, file.id, email, limit);
                     }
 
@@ -140,11 +149,14 @@ async function processFolder(drive, folderId, email, limit) {
                 await Promise.all(tasks);
             }
         } catch (err) {
-            console.error(`Error processing folder contents ${folderId}:`, err.message);
-            // Decide whether to stop or continue. Continue is safer for partial success.
+            console.error(`Error listing folder ${folderId}:`, err.message);
             pageToken = null; // stop this folder loop
         }
     } while (pageToken);
+
+    if (totalProcessed > 0) {
+        console.log(`  -> Folder ${folderId}: processed ${totalProcessed} items.`);
+    }
 }
 
 async function acceptTransfer(argv) {
