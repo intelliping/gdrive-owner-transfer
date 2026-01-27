@@ -49,7 +49,7 @@ async function discoverItems(drive, folderId, queryOverride = null) {
                     q: query,
                     fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents)',
                     pageToken: pageToken,
-                    pageSize: 100,
+                    pageSize: 1000,
                 }),
                 `Discover:${folderId || 'Root'}`
             );
@@ -192,25 +192,69 @@ async function acceptTransfer(argv) {
 
         // 1. Discovery
         console.log('Phase 1: Discovering items shared with me...');
-        let allItems = [];
-        if (folder) {
-            // First accept the folder itself
-            try {
-                await acceptItem(drive, { id: folder, name: 'Target Folder' }, true);
-            } catch (e) { }
-            allItems = await discoverItems(drive, folder);
-        } else {
-            allItems = await discoverItems(drive, null, "sharedWithMe = true and trashed = false");
-        }
-        console.log(`Discovery complete. Found ${allItems.length} total items.`);
+        let topLevelItems = [];
+        let nestedItems = [];
 
-        // 2. Process
-        console.log('Phase 2: Finalizing ownership acceptance...');
-        await processQueue(allItems, (item) => acceptItem(drive, item, false), concurrency);
+        if (folder) {
+            // Case A: Specific folder provided as root
+            const rootRes = await executeWithRetry(
+                () => drive.files.get({ fileId: folder, fields: 'id, name, mimeType, capabilities, parents' }),
+                'GetRoot'
+            );
+            const rootItem = rootRes.data;
+            topLevelItems = [rootItem];
+
+            console.log(`  -> Root folder identified: ${rootItem.name}`);
+            nestedItems = await discoverItems(drive, folder);
+        } else {
+            // Case B: Full drive transfer (items directly in sharedWithMe)
+            let pageToken = null;
+            do {
+                const res = await executeWithRetry(
+                    () => drive.files.list({
+                        q: "sharedWithMe = true and trashed = false",
+                        fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents)',
+                        pageToken: pageToken,
+                        pageSize: 1000
+                    }),
+                    'ListShared'
+                );
+                const files = res.data.files || [];
+                topLevelItems.push(...files);
+                pageToken = res.data.nextPageToken;
+            } while (pageToken);
+
+            console.log(`  -> Found ${topLevelItems.length} top-level shared items.`);
+
+            for (const item of topLevelItems) {
+                if (item.mimeType === 'application/vnd.google-apps.folder') {
+                    console.log(`  -> Crawling shared folder: ${item.name}`);
+                    const subItems = await discoverItems(drive, item.id);
+                    nestedItems.push(...subItems);
+                }
+            }
+        }
+
+        const rootItems = topLevelItems;
+        const allNestedItems = nestedItems;
+
+        console.log(`Discovery complete. Root Items: ${rootItems.length}, Nested Items: ${allNestedItems.length}`);
+
+        // 2. Process Root Items First (Concurrently)
+        if (rootItems.length > 0) {
+            console.log('Phase 2: Transferring root items to target root...');
+            await processQueue(rootItems, (item) => acceptItem(drive, item, true), concurrency);
+        }
+
+        // 3. Process the rest (Concurrently)
+        if (allNestedItems.length > 0) {
+            console.log('Phase 3: Transferring nested folders and files...');
+            await processQueue(allNestedItems, (item) => acceptItem(drive, item, false), concurrency);
+        }
 
         console.log('Ownership acceptance complete.');
     } catch (err) {
-        console.error('Critical error in acceptTransfer:', err);
+        console.error('Critical error in acceptTransfer:', err.message);
     }
 }
 
