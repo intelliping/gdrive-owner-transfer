@@ -75,23 +75,15 @@ Run this while logged into the account that currently owns the files.
 node transfer.js initiate \
   --folder <SOURCE_FOLDER_ID> \
   --to <TARGET_EMAIL> \
-  --credentials <PATH_TO_CREDENTIALS_JSON> \
-  --concurrency 10
-```
-
-**Or, to transfer the entire drive:**
-
-```bash
-node transfer.js initiate \
-  --to <TARGET_EMAIL> \
-  --credentials <PATH_TO_CREDENTIALS_JSON> \
-  --concurrency 10
+  --credentials secret/client_secret_xxxx.json
 ```
 
 -   **`folder`**: (Optional) The ID of the folder you want to transfer. **Omit to transfer your entire drive.**
 -   **`to`**: The email address of the destination (@gmail.com) account.
 -   **`credentials`**: Path to your downloaded client secret JSON.
--   **`concurrency`**: (Optional) Number of parallel requests (default: 5).
+-   **`token`**: (Optional) Path to store/load the OAuth token. **Defaults to `secret/<project_id>.token.json`.**
+-   **`save-token`**: (Optional) Whether to persist the token to disk. **Defaults to `true`. Use `--no-save-token` to disable.**
+-   **`concurrency`**: (Optional) Number of parallel requests (default: 10).
 
 ### Step 2: Accept Transfer (Destination Account)
 
@@ -100,13 +92,14 @@ Run this while logged into the account receiving the files.
 ```bash
 node transfer.js accept \
   --folder <SOURCE_FOLDER_ID> \
-  --credentials <PATH_TO_CREDENTIALS_JSON> \
-  --concurrency 10
+  --credentials secret/client_secret_xxxx.json
 ```
 
 -   **`folder`**: (Recommended) Provide the same Folder ID to target it specifically.
 -   **`credentials`**: Path to the same client secret JSON (authorized by the destination user).
--   **`concurrency`**: (Optional) Number of parallel requests (default: 5).
+-   **`token`**: (Optional) Path to store/load the OAuth token. **Defaults to `secret/<project_id>.token.json`.**
+-   **`save-token`**: (Optional) Whether to persist the token to disk. **Defaults to `true`. Use `--no-save-token` to disable.**
+-   **`concurrency`**: (Optional) Number of parallel requests (default: 10).
 
 ## Troubleshooting
 
@@ -114,7 +107,7 @@ node transfer.js accept \
 -   **Rate Limits**: Google Drive API has limits; the tool includes automatic delays between requests.
 -   **"Owner cannot be removed"**: This warning usually occurs if a file is already owned by the destination account or is in a partially transferred state.
 -   **Shortcuts**: Google Drive shortcuts (`application/vnd.google-apps.shortcut`) cannot have their ownership transferred. The tool will skip these and log a warning.
--   **In-Memory Tokens**: For security, this app does not save tokens. You will need to authorize each session.
+-   **Token Persistence**: By default, the tool saves your login session to the `secret/` folder. This allows you to run multiple transfers without logging in every time. You can disable this with `--no-save-token`.
 
 ## License
 

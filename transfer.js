@@ -9,337 +9,314 @@ async function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function initiateTransfer(argv) {
-    const { folder, to, credentials, concurrency } = argv;
-    console.log(`Starting Initiate Mode...`);
-    console.log(`Target Folder: ${folder || 'Entire Drive (root)'}`);
-    console.log(`Target Email: ${to}`);
-    console.log(`Concurrency: ${concurrency}`);
-
-    try {
-        const authClient = await authorize(credentials);
-        const drive = google.drive({ version: 'v3', auth: authClient });
-        const limit = pLimit(concurrency);
-
-        if (folder) {
-            // Process a specific folder
-            console.log(`Processing root folder: ${folder}`);
-            await applyPendingOwner(drive, folder, to);
-            await processFolder(drive, folder, to, limit);
-        } else {
-            // Process entire drive root
-            console.log(`Processing entire My Drive root...`);
-            await processFolder(drive, 'root', to, limit);
+/**
+ * Helper to execute a Drive API call with basic retry for rate limits (429 only).
+ */
+async function executeWithRetry(apiCall, context = 'API') {
+    let retries = 0;
+    const maxRetries = 5;
+    while (retries < maxRetries) {
+        try {
+            return await apiCall();
+        } catch (err) {
+            if (err.code === 429 && retries < maxRetries - 1) {
+                retries++;
+                const wait = Math.pow(2, retries) * 1000 + Math.random() * 1000;
+                console.warn(`  [${context}] Rate limit hit. Retrying in ${Math.round(wait)}ms...`);
+                await sleep(wait);
+                continue;
+            }
+            throw err;
         }
-
-        console.log('Initiate transfer completed successfully.');
-    } catch (err) {
-        console.error('Error during initiate transfer:', err);
     }
 }
 
-async function applyPendingOwner(drive, fileId, email, fileName = 'Unknown') {
-    try {
-        // Check if the destination email already has permission
-        const permRes = await drive.permissions.list({
-            fileId: fileId,
-            fields: 'permissions(id, emailAddress, role, pendingOwner)',
-        });
-
-        const existingPerm = permRes.data.permissions.find(
-            p => p.emailAddress && p.emailAddress.toLowerCase() === email.toLowerCase()
-        );
-
-        if (existingPerm) {
-            if (existingPerm.pendingOwner) {
-                console.log(`  -> [${fileName}] Already pending owner.`);
-            } else {
-                console.log(`  -> [${fileName}] Updating existing permission to add pendingOwner.`);
-                const updateRes = await drive.permissions.update({
-                    fileId: fileId,
-                    permissionId: existingPerm.id,
-                    resource: {
-                        role: 'writer',
-                        pendingOwner: true
-                    },
-                    fields: 'id, role, pendingOwner'
-                });
-                if (updateRes.data.pendingOwner) {
-                    console.log(`  -> [${fileName}] pendingOwner permission updated successfully.`);
-                } else {
-                    console.warn(`  -> [${fileName}] WARNING: API returned pendingOwner=false after update.`);
-                }
-            }
-        } else {
-            // Create new permission
-            const createRes = await drive.permissions.create({
-                fileId: fileId,
-                resource: {
-                    role: 'writer',
-                    type: 'user',
-                    emailAddress: email,
-                    pendingOwner: true
-                },
-                moveToNewOwnersRoot: true,
-                fields: 'id, role, pendingOwner'
-            });
-            if (createRes.data.pendingOwner) {
-                console.log(`  -> [${fileName}] pendingOwner permission added successfully.`);
-            } else {
-                console.warn(`  -> [${fileName}] API ignored pendingOwner on create. Retrying with update...`);
-                const retryRes = await drive.permissions.update({
-                    fileId: fileId,
-                    permissionId: createRes.data.id,
-                    resource: {
-                        role: 'writer',
-                        pendingOwner: true
-                    },
-                    fields: 'id, role, pendingOwner'
-                });
-                if (retryRes.data.pendingOwner) {
-                    console.log(`  -> [${fileName}] Force update successful. pendingOwner is now true.`);
-                } else {
-                    console.error(`  -> [${fileName}] ERROR: Force update failed. pendingOwner is still false.`);
-                }
-            }
-        }
-    } catch (permErr) {
-        console.error(`  -> [${fileName}] Failed to list/update permission:`, permErr.message);
-    }
-}
-
-async function processFolder(drive, folderId, email, limit) {
-    // 1. Process files in the current folder
+/**
+ * PHASE 1: Sequential Discovery
+ * Builds a flat list of all items to be processed.
+ */
+async function discoverItems(drive, folderId, queryOverride = null) {
+    const items = [];
     let pageToken = null;
-    let totalProcessed = 0;
     let pageNum = 0;
+    const query = queryOverride || `'${folderId}' in parents and trashed = false`;
 
     do {
         pageNum++;
         try {
-            const res = await drive.files.list({
-                q: `'${folderId}' in parents and trashed = false`,
-                fields: 'nextPageToken, files(id, name, mimeType)',
-                pageToken: pageToken,
-                pageSize: 100,
-            });
+            const res = await executeWithRetry(
+                () => drive.files.list({
+                    q: query,
+                    fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents)',
+                    pageToken: pageToken,
+                    pageSize: 100,
+                }),
+                `Discover:${folderId || 'Root'}`
+            );
 
-            const files = res.data.files;
+            const files = res.data.files || [];
             pageToken = res.data.nextPageToken;
-            totalProcessed += files.length;
 
-            console.log(`[Folder ${folderId}] Page ${pageNum}: ${files.length} items${pageToken ? ' (more pages...)' : ' (last page)'}`);
-
-            if (files.length) {
-                const tasks = files.map(file => limit(async () => {
-                    console.log(`Processing child: ${file.name} (${file.id})`);
-
-                    // Try to apply permission (don't let errors stop recursion)
-                    try {
-                        await applyPendingOwner(drive, file.id, email, file.name);
-                    } catch (permErr) {
-                        console.error(`  -> [${file.name}] Permission error: ${permErr.message}`);
-                    }
-
-                    // ALWAYS recurse into subfolders, even if permission failed
-                    if (file.mimeType === 'application/vnd.google-apps.folder') {
-                        console.log(`  -> Entering subfolder: ${file.name}`);
-                        await processFolder(drive, file.id, email, limit);
-                    }
-
-                    // Small delay to prevent bursting
-                    await sleep(100);
-                }));
-                await Promise.all(tasks);
+            for (const file of files) {
+                items.push(file);
+                if (file.mimeType === 'application/vnd.google-apps.folder') {
+                    console.log(`  -> Discovered folder: ${file.name} (crawling...)`);
+                    const subItems = await discoverItems(drive, file.id);
+                    items.push(...subItems);
+                }
             }
         } catch (err) {
-            console.error(`Error listing folder ${folderId}:`, err.message);
-            pageToken = null; // stop this folder loop
+            console.error(`Error during discovery in ${folderId}:`, err.message);
+            pageToken = null;
         }
     } while (pageToken);
 
-    if (totalProcessed > 0) {
-        console.log(`  -> Folder ${folderId}: processed ${totalProcessed} items.`);
+    return items;
+}
+
+/**
+ * PHASE 2: Concurrent Processing
+ */
+async function processQueue(items, action, concurrency) {
+    const limit = pLimit(concurrency);
+    let completed = 0;
+    const total = items.length;
+
+    console.log(`Starting processing of ${total} items with concurrency ${concurrency}...`);
+
+    const tasks = items.map(item => limit(async () => {
+        try {
+            await action(item);
+        } catch (err) {
+            console.error(`  -> [${item.name}] Failed: ${err.message}`);
+        } finally {
+            completed++;
+            if (completed % 10 === 0 || completed === total) {
+                console.log(`Progress: ${completed}/${total} items processed.`);
+            }
+        }
+    }));
+
+    await Promise.all(tasks);
+}
+
+async function initiateTransfer(argv) {
+    const { folder, to, credentials, concurrency } = argv;
+    console.log(`Initiating transfer to ${to}...`);
+
+    try {
+        const authClient = await authorize(credentials, argv.token, argv.saveToken);
+        const drive = google.drive({ version: 'v3', auth: authClient });
+
+        // 1. Discovery
+        console.log('Phase 1: Discovering all files and folders...');
+        let allItems = [];
+        if (folder) {
+            // Apply to the root folder itself first
+            await applyPendingOwner(drive, { id: folder, name: 'Root Folder' }, to);
+            allItems = await discoverItems(drive, folder);
+        } else {
+            allItems = await discoverItems(drive, 'root');
+        }
+        console.log(`Discovery complete. Found ${allItems.length} total items.`);
+
+        // 2. Process
+        console.log('Phase 2: Applying pending owner permissions...');
+        await processQueue(allItems, (item) => applyPendingOwner(drive, item, to), concurrency);
+
+        console.log('Full transfer initiation completed successfully.');
+    } catch (err) {
+        console.error('Critical error in initiateTransfer:', err);
+    }
+}
+
+async function applyPendingOwner(drive, item, email) {
+    const { id: fileId, name: fileName } = item;
+    try {
+        const res = await executeWithRetry(
+            () => drive.permissions.list({
+                fileId: fileId,
+                fields: 'permissions(id, emailAddress, role, pendingOwner)',
+            }),
+            `ListPerm:${fileName}`
+        );
+
+        const existingPerm = res.data.permissions.find(
+            p => p.emailAddress && p.emailAddress.toLowerCase() === email.toLowerCase()
+        );
+
+        if (existingPerm) {
+            if (existingPerm.role === 'owner') return; // Already owner
+            if (existingPerm.pendingOwner) return; // Already pending
+
+            await executeWithRetry(
+                () => drive.permissions.update({
+                    fileId: fileId,
+                    permissionId: existingPerm.id,
+                    resource: { role: 'writer', pendingOwner: true },
+                    fields: 'id, pendingOwner'
+                }),
+                `UpdatePerm:${fileName}`
+            );
+        } else {
+            await executeWithRetry(
+                () => drive.permissions.create({
+                    fileId: fileId,
+                    resource: {
+                        role: 'writer',
+                        type: 'user',
+                        emailAddress: email,
+                        pendingOwner: true
+                    },
+                    moveToNewOwnersRoot: true, // Helper for move-to-root
+                    fields: 'id, pendingOwner'
+                }),
+                `CreatePerm:${fileName}`
+            );
+        }
+    } catch (permErr) {
+        // Log skip but don't stop the queue
+        if (permErr.code !== 403) {
+            console.error(`  -> [${fileName}] Permission error: ${permErr.message}`);
+        }
     }
 }
 
 async function acceptTransfer(argv) {
     const { credentials, folder, concurrency } = argv;
-    console.log(`Starting Accept Mode...`);
-    console.log(`Concurrency: ${concurrency}`);
+    console.log(`Accepting ownership transfer...`);
 
     try {
-        const authClient = await authorize(credentials);
+        const authClient = await authorize(credentials, argv.token, argv.saveToken);
         const drive = google.drive({ version: 'v3', auth: authClient });
-        const limit = pLimit(concurrency);
 
+        // 1. Discovery
+        console.log('Phase 1: Discovering items shared with me...');
+        let allItems = [];
         if (folder) {
-            console.log(`Targeting specific folder: ${folder}`);
-            // Force accept the target folder first
-            await acceptItem(drive, folder, 'Target Folder', true);
-            // Then crawl its children
-            await performAcceptCrawl(drive, folder, limit);
+            // First accept the folder itself
+            try {
+                await acceptItem(drive, { id: folder, name: 'Target Folder' }, true);
+            } catch (e) { }
+            allItems = await discoverItems(drive, folder);
         } else {
-            console.log('Searching for all pending transfers...');
-            await performAcceptCrawl(drive, null, limit);
+            allItems = await discoverItems(drive, null, "sharedWithMe = true and trashed = false");
         }
+        console.log(`Discovery complete. Found ${allItems.length} total items.`);
 
-        console.log(`Accept transfer mode completed.`);
+        // 2. Process
+        console.log('Phase 2: Finalizing ownership acceptance...');
+        await processQueue(allItems, (item) => acceptItem(drive, item, false), concurrency);
+
+        console.log('Ownership acceptance complete.');
     } catch (err) {
-        console.error('Error during accept transfer:', err);
+        console.error('Critical error in acceptTransfer:', err);
     }
 }
 
-async function acceptItem(drive, fileId, name, forceMoveToRoot = false) {
+async function acceptItem(drive, item, forceMoveToRoot) {
+    const { id: fileId, name: fileName } = item;
     try {
-        const fileRes = await drive.files.get({
-            fileId: fileId,
-            fields: 'id, name, capabilities, parents'
-        });
+        // We need capabilities to know if we can accept
+        const fileRes = await executeWithRetry(
+            () => drive.files.get({
+                fileId: fileId,
+                fields: 'id, name, capabilities, parents'
+            }),
+            `GetFile:${fileName}`
+        );
         const file = fileRes.data;
 
         if (file.capabilities && file.capabilities.canAcceptOwnership) {
-            console.log(`Accepting ownership for: ${file.name} (${file.id})`);
-
-            // Heuristic for root: no parents OR explicitly forced
-            const moveToRoot = forceMoveToRoot || (!file.parents || file.parents.length === 0);
-
-            const permList = await drive.permissions.list({
-                fileId: file.id,
-                fields: 'permissions(id, role, pendingOwner)',
-            });
+            const permList = await executeWithRetry(
+                () => drive.permissions.list({
+                    fileId: fileId,
+                    fields: 'permissions(id, role, pendingOwner)',
+                }),
+                `ListPermAccept:${fileName}`
+            );
             const myPermission = permList.data.permissions.find(p => p.pendingOwner === true);
 
             if (myPermission) {
-                await drive.permissions.update({
-                    fileId: file.id,
-                    permissionId: myPermission.id,
-                    transferOwnership: true,
-                    moveToNewOwnersRoot: moveToRoot,
-                    resource: { role: 'owner' }
-                });
-                console.log(`  -> Ownership accepted. (Move to root: ${moveToRoot})`);
-
-                // If it was supposed to go to root but didn't (common with personal accounts), 
-                // we can try an explicit move if we are now the owner.
-                if (moveToRoot) {
-                    try {
-                        // To move to root, we add 'root' to parents and remove current parents
-                        const currentParents = (file.parents || []).join(',');
-                        await drive.files.update({
-                            fileId: file.id,
-                            addParents: 'root',
-                            removeParents: currentParents,
-                            fields: 'id, parents'
-                        });
-                        console.log(`  -> Explicitly moved ${file.name} to My Drive root.`);
-                    } catch (moveErr) {
-                        // Might fail if already there or permission issues, log and continue
-                        console.log(`  -> (Optional) Explicit move to root status: ${moveErr.message}`);
-                    }
-                }
-                return true;
+                await executeWithRetry(
+                    () => drive.permissions.update({
+                        fileId: fileId,
+                        permissionId: myPermission.id,
+                        transferOwnership: true,
+                        moveToNewOwnersRoot: forceMoveToRoot || (!file.parents || file.parents.length === 0),
+                        resource: { role: 'owner' }
+                    }),
+                    `TransferOwn:${fileName}`
+                );
             }
-        } else {
-            // Already owner or no permission to accept
-            return false;
         }
     } catch (err) {
-        console.error(`  -> [${name}] Error in acceptItem: ${err.message}`);
-        return false;
+        // Silently skip if we can't accept (already owner or something else)
     }
 }
 
-async function performAcceptCrawl(drive, folderId, limit) {
-    let pageToken = null;
-    let totalProcessed = 0;
-    let pageNum = 0;
-    const query = folderId
-        ? `'${folderId}' in parents and trashed = false`
-        : "sharedWithMe = true and trashed = false";
+async function listFolderContent(argv) {
+    const { folder, credentials } = argv;
+    console.log(`Listing contents of folder: ${folder}`);
 
-    do {
-        pageNum++;
-        try {
+    try {
+        const authClient = await authorize(credentials, argv.token, argv.saveToken);
+        const drive = google.drive({ version: 'v3', auth: authClient });
+
+        let pageToken = null;
+        do {
             const res = await drive.files.list({
-                q: query,
-                fields: 'nextPageToken, files(id, name, capabilities, parents, mimeType)',
+                q: `'${folder}' in parents`,
+                fields: 'nextPageToken, files(id, name, mimeType, owners, trashed, permissions)',
                 pageToken: pageToken,
-                pageSize: 100
+                pageSize: 1000
             });
 
-            const files = res.data.files;
+            const files = res.data.files || [];
             pageToken = res.data.nextPageToken;
-            totalProcessed += files.length;
 
-            console.log(`[Accept ${folderId || 'sharedWithMe'}] Page ${pageNum}: ${files.length} items${pageToken ? ' (more pages...)' : ' (last page)'}`);
+            for (const file of files) {
+                const ownerString = file.owners ? file.owners.map(o => o.emailAddress).join(', ') : 'Unknown';
+                const pendingOwners = (file.permissions || [])
+                    .filter(p => p.pendingOwner)
+                    .map(p => p.emailAddress)
+                    .join(', ');
+                const pendingString = pendingOwners ? ` [PENDING: ${pendingOwners}]` : '';
 
-            if (files.length) {
-                const tasks = files.map(file => limit(async () => {
-                    // 1. Try to accept it (don't let errors stop recursion)
-                    try {
-                        await acceptItem(drive, file.id, file.name, false);
-                    } catch (acceptErr) {
-                        console.error(`  -> [${file.name}] Accept error: ${acceptErr.message}`);
-                    }
-
-                    // 2. ALWAYS crawl folders, even if accept failed
-                    if (file.mimeType === 'application/vnd.google-apps.folder') {
-                        console.log(`  -> Entering subfolder: ${file.name}`);
-                        await performAcceptCrawl(drive, file.id, limit);
-                    }
-                    await sleep(100);
-                }));
-                await Promise.all(tasks);
+                console.log(`[${file.trashed ? 'TRASHED' : 'ACTIVE'}] ${file.name} (ID: ${file.id})${pendingString} - Owner: ${ownerString}`);
             }
-        } catch (err) {
-            console.error(`Error listing files in ${folderId || 'search'}:`, err.message);
-            pageToken = null;
-        }
-    } while (pageToken);
+        } while (pageToken);
+
+    } catch (err) {
+        console.error('Error listing folder:', err.message);
+    }
 }
 
 yargs(hideBin(process.argv))
     .command('initiate', 'Initiate ownership transfer', (yargs) => {
         return yargs
-            .option('folder', {
-                describe: 'Source Folder ID (omit to transfer entire drive)',
-                type: 'string',
-                demandOption: false
-            })
-            .option('to', {
-                describe: 'Target Account Email (the new owner)',
-                type: 'string',
-                demandOption: true
-            })
-            .option('credentials', {
-                describe: 'Path to credentials.json',
-                type: 'string',
-                demandOption: true
-            })
-            .option('concurrency', {
-                describe: 'Number of parallel requests',
-                type: 'number',
-                default: 5
-            });
+            .option('folder', { describe: 'Source Folder ID', type: 'string' })
+            .option('to', { describe: 'Target Email', type: 'string', demandOption: true })
+            .option('credentials', { describe: 'Path to credentials.json', type: 'string', demandOption: true })
+            .option('concurrency', { describe: 'Parallel tasks', type: 'number', default: 10 })
+            .option('token', { describe: 'Path to store/load OAuth token', type: 'string' })
+            .option('save-token', { describe: 'Whether to persist the token', type: 'boolean', default: true });
     }, initiateTransfer)
     .command('accept', 'Accept ownership transfer', (yargs) => {
         return yargs
-            .option('credentials', {
-                describe: 'Path to credentials.json',
-                type: 'string',
-                demandOption: true
-            })
-            .option('folder', {
-                describe: 'Target Folder ID to accept (and its children)',
-                type: 'string'
-            })
-            .option('concurrency', {
-                describe: 'Number of parallel requests',
-                type: 'number',
-                default: 5
-            });
+            .option('credentials', { describe: 'Path to credentials.json', type: 'string', demandOption: true })
+            .option('folder', { describe: 'Folder ID to accept', type: 'string' })
+            .option('concurrency', { describe: 'Parallel tasks', type: 'number', default: 10 })
+            .option('token', { describe: 'Path to store/load OAuth token', type: 'string' })
+            .option('save-token', { describe: 'Whether to persist the token', type: 'boolean', default: true });
     }, acceptTransfer)
-    .demandCommand(1, 'You must run a valid command')
+    .command('list', 'List contents of a folder', (yargs) => {
+        return yargs
+            .option('folder', { describe: 'Folder ID', type: 'string', demandOption: true })
+            .option('credentials', { describe: 'Path to credentials.json', type: 'string', demandOption: true })
+            .option('token', { describe: 'Path to store/load OAuth token', type: 'string' })
+            .option('save-token', { describe: 'Whether to persist the token', type: 'boolean', default: true });
+    }, listFolderContent)
+    .demandCommand(1)
     .help()
     .argv;
