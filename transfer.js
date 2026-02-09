@@ -47,7 +47,7 @@ async function discoverItems(drive, folderId, queryOverride = null) {
             const res = await executeWithRetry(
                 () => drive.files.list({
                     q: query,
-                    fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents)',
+                    fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents, shortcutDetails)',
                     pageToken: pageToken,
                     pageSize: 1000,
                 }),
@@ -62,6 +62,10 @@ async function discoverItems(drive, folderId, queryOverride = null) {
                 if (file.mimeType === 'application/vnd.google-apps.folder') {
                     console.log(`  -> Discovered folder: ${file.name} (crawling...)`);
                     const subItems = await discoverItems(drive, file.id);
+                    items.push(...subItems);
+                } else if (file.mimeType === 'application/vnd.google-apps.shortcut' && file.shortcutDetails && file.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder') {
+                    console.log(`  -> Discovered shortcut folder: ${file.name} (crawling target...)`);
+                    const subItems = await discoverItems(drive, file.shortcutDetails.targetId);
                     items.push(...subItems);
                 }
             }
@@ -112,9 +116,22 @@ async function initiateTransfer(argv) {
         console.log('Phase 1: Discovering all files and folders...');
         let allItems = [];
         if (folder) {
+            // Fetch root file details to handle shortcuts
+            const rootRes = await executeWithRetry(
+                () => drive.files.get({ fileId: folder, fields: 'id, name, mimeType, shortcutDetails' }),
+                'GetRoot'
+            );
+            const rootFile = rootRes.data;
+
             // Apply to the root folder itself first
-            await applyPendingOwner(drive, { id: folder, name: 'Root Folder' }, to);
-            allItems = await discoverItems(drive, folder);
+            await applyPendingOwner(drive, { id: folder, name: rootFile.name }, to);
+
+            let crawlId = folder;
+            if (rootFile.mimeType === 'application/vnd.google-apps.shortcut' && rootFile.shortcutDetails && rootFile.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder') {
+                console.log(`  -> Root is a shortcut. Crawling target folder: ${rootFile.shortcutDetails.targetId}`);
+                crawlId = rootFile.shortcutDetails.targetId;
+            }
+            allItems = await discoverItems(drive, crawlId);
         } else {
             allItems = await discoverItems(drive, 'root');
         }
@@ -198,14 +215,20 @@ async function acceptTransfer(argv) {
         if (folder) {
             // Case A: Specific folder provided as root
             const rootRes = await executeWithRetry(
-                () => drive.files.get({ fileId: folder, fields: 'id, name, mimeType, capabilities, parents' }),
+                () => drive.files.get({ fileId: folder, fields: 'id, name, mimeType, capabilities, parents, shortcutDetails' }),
                 'GetRoot'
             );
             const rootItem = rootRes.data;
             topLevelItems = [rootItem];
 
             console.log(`  -> Root folder identified: ${rootItem.name}`);
-            nestedItems = await discoverItems(drive, folder);
+
+            let crawlId = folder;
+            if (rootItem.mimeType === 'application/vnd.google-apps.shortcut' && rootItem.shortcutDetails && rootItem.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder') {
+                console.log(`  -> Root is a shortcut. Crawling target folder: ${rootItem.shortcutDetails.targetId}`);
+                crawlId = rootItem.shortcutDetails.targetId;
+            }
+            nestedItems = await discoverItems(drive, crawlId);
         } else {
             // Case B: Full drive transfer (items directly in sharedWithMe)
             let pageToken = null;
@@ -213,7 +236,7 @@ async function acceptTransfer(argv) {
                 const res = await executeWithRetry(
                     () => drive.files.list({
                         q: "sharedWithMe = true and trashed = false",
-                        fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents)',
+                        fields: 'nextPageToken, files(id, name, mimeType, capabilities, parents, shortcutDetails)',
                         pageToken: pageToken,
                         pageSize: 1000
                     }),
@@ -230,6 +253,10 @@ async function acceptTransfer(argv) {
                 if (item.mimeType === 'application/vnd.google-apps.folder') {
                     console.log(`  -> Crawling shared folder: ${item.name}`);
                     const subItems = await discoverItems(drive, item.id);
+                    nestedItems.push(...subItems);
+                } else if (item.mimeType === 'application/vnd.google-apps.shortcut' && item.shortcutDetails && item.shortcutDetails.targetMimeType === 'application/vnd.google-apps.folder') {
+                    console.log(`  -> Crawling shared shortcut folder: ${item.name}`);
+                    const subItems = await discoverItems(drive, item.shortcutDetails.targetId);
                     nestedItems.push(...subItems);
                 }
             }
